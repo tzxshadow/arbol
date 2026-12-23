@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>🎄</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #173B2A; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="lienzo"></canvas>
+<script>
+// ======================= CONFIGURACIÓN =======================
+const FONDO = "#050607";
+const FONDO_CARTA = "#173B2A";
+
+// Los tres textos (déjalos como "" si no quieres ninguno). La carta inicial no lleva letras.
+const TITULO = "FELIZ NAVIDAD";
+const SUBTITULO = "";
+const TEXTO_ESQUINA = "";
+
+const D = 4.6;                 // distancia de la cámara
+const VEL_GIRO = 0.36;         // giro del árbol (rad/s)
+const INICIO_EXPLOSION = 26;   // segundos tras salir el árbol (pon 0 para que NUNCA explote y se quede el árbol)
+const GRAVEDAD = 195;
+
+// Números, letras y símbolos, de menos a más "tinta"
+const RAMPA = [".", "'", ",", ":", ";", "-", "~", "=", "+", "*", "i", "l", "c", "o", "x", "v", "z",
+               "1", "4", "2", "3", "5", "9", "u", "n", "s", "e", "a", "A", "E", "S", "B", "R", "H", "K",
+               "#", "%", "&", "$", "M", "W", "N", "0", "8", "@"];
+
+// Colores del arbol.py original
+const VERDE_COPA = ["#174f35", "#1e6841", "#287a4c", "#398b58", "#579c69", "#79ae7e"];
+const PAL_MADERA = ["#5e3415", "#8a4d1e", "#a85e24", "#d18332", "#f0ac49", "#ffd477"];
+const PAL_DORADO = ["#7a591e", "#b8862f", "#d2a84b", "#e6c76b", "#f4e4a5", "#fff8df"];
+const PAL_ROJO   = ["#52171b", "#7d2931", "#b7353d", "#d95750", "#eb827a", "#f8c0bc"];
+const PAL_AMBAR  = ["#5c3818", "#8f5926", "#c9823a", "#e9bd68", "#f4e4a5", "#fff5cc"];
+const PAL_PERG   = ["#4a3e2a", "#77664d", "#a88e68", "#c6b28a", "#ddcda6", "#f1e4c0"];   // papel de la carta
+const ESTRELLAS_COLOR = ["#b8a888", "#d9c8a8", "#e6c76b", "#fff8df"];
+const COLOR_AMBIENTE = "#101a14";
+const AMBIENTE_CARTA = "#1d4632";
+const ADORNO_PALS = [PAL_ROJO, PAL_DORADO, PAL_AMBAR, VERDE_COPA];
+
+// ======================= UTILIDADES =======================
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const TAU = Math.PI * 2;
+const limitar01 = (v) => Math.max(0, Math.min(1, v));
+const salidaCubica = (v) => 1 - Math.pow(1 - limitar01(v), 3);
+const entraSale = (v) => { v = limitar01(v); return v < 0.5 ? 4 * v * v * v : 1 - Math.pow(-2 * v + 2, 3) / 2; };
+const entraCubica = (v) => { v = limitar01(v); return v * v * v; };
+const suave = (a, b, x) => { const v = limitar01((x - a) / (b - a)); return v * v * (3 - 2 * v); };
+function salidaRebote(x) {
+  x = limitar01(x);
+  const c1 = 1.2, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+}
+function hexARgb(h) { return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]; }
+function mezcla(a, b, f) {
+  const A = hexARgb(a), B = hexARgb(b);
+  return "#" + A.map((v, i) => Math.round(v + (B[i] - v) * f).toString(16).padStart(2, "0")).join("");
+}
+function oscurecer(c, f) {
+  const k = 1 - limitar01(f), A = hexARgb(c);
+  return "#" + A.map((v) => Math.round(v * k).toString(16).padStart(2, "0")).join("");
+}
+function caracterPara(br, n) {
+  let k = Math.floor(br * (RAMPA.length - 1) + (n - 0.5) * 1.5);
+  return RAMPA[Math.max(0, Math.min(RAMPA.length - 1, k))];
+}
+function colorPara(pal, br, n) {
+  const k = Math.floor(br * pal.length + (n - 0.5) * 0.9);
+  return pal[Math.max(0, Math.min(pal.length - 1, k))];
+}
+const LUZ = (() => { const l = [-0.45, 0.55, 0.7], m = Math.hypot(l[0], l[1], l[2]); return [l[0] / m, l[1] / m, l[2] / m]; })();
+
+// ======================= PANTALLA =======================
+const lienzo = document.getElementById("lienzo");
+const ctx = lienzo.getContext("2d");
+let W, H, dpr, S, PASO_X, PASO_Y, MARGEN_X, MARGEN_Y, cx, cy, escalaUI;
+let xs, ys, columnas, filas, total, ruidoA, ruidoB, zbuf, aChar, aColor, fuente;
+let ew, eh, ecx, ecy;                       // sobre de la carta
+let PTS = [], ADORNOS = [];
+let estrellas, digitos, copos;
+let cY = 1, sY = 0, cX = 1, sX = 0;
+
+const CAPAS = [   // [y_abajo, y_arriba, r_abajo, r_arriba]
+  [-0.62, -0.18, 0.72, 0.24],
+  [-0.34, 0.10, 0.62, 0.19],
+  [-0.08, 0.34, 0.51, 0.15],
+  [0.16, 0.55, 0.40, 0.11],
+  [0.38, 0.76, 0.27, 0.03],
+];
+function radioCopa(y) {
+  let r = 0.05;
+  for (const [y0, y1, r0, r1] of CAPAS) if (y >= y0 && y <= y1) r = Math.max(r, r0 + (r1 - r0) * (y - y0) / (y1 - y0));
+  return r;
+}
+
+const T_COPA = 0, T_TRONCO = 1, T_GUIRNALDA = 2, T_CAJA = 3, T_CINTA = 4, T_ESTRELLA = 5;
+
+function configurar() {
+  W = Math.max(280, window.innerWidth); H = Math.max(280, window.innerHeight);
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (W * H * dpr * dpr > 6e6) dpr = Math.sqrt(6e6 / (W * H));
+  lienzo.width = Math.round(W * dpr); lienzo.height = Math.round(H * dpr);
+  lienzo.style.width = W + "px"; lienzo.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  S = Math.min(W / 2.1, H / 2.75);
+  PASO_Y = Math.max(6, Math.min(18, S / 22));
+  PASO_X = PASO_Y * 0.75;
+  while ((W / PASO_X) * (H / PASO_Y) > 26000) { PASO_Y += 0.5; PASO_X = PASO_Y * 0.75; }
+  escalaUI = PASO_X / 9;
+  MARGEN_X = PASO_X / 2; MARGEN_Y = PASO_Y / 2;
+  cx = W / 2; cy = H * 0.58;
+  fuente = "bold " + (PASO_X * 1.35).toFixed(1) + "px Consolas, 'Courier New', monospace";
+  columnas = Math.floor(W / PASO_X); filas = Math.floor(H / PASO_Y);
+  total = columnas * filas;
+  xs = []; ys = [];
+  for (let i = 0; i < columnas; i++) xs.push(MARGEN_X + i * PASO_X);
+  for (let j = 0; j < filas; j++) ys.push(MARGEN_Y + j * PASO_Y);
+  const R = mulberry32(777);
+  ruidoA = new Float32Array(total); ruidoB = new Float32Array(total);
+  for (let i = 0; i < total; i++) { ruidoA[i] = R(); ruidoB[i] = R(); }
+  zbuf = new Float32Array(total); aChar = new Array(total); aColor = new Array(total);
+
+  // sobre de la carta
+  ew = Math.min(W * 0.74, H * 0.40 * 1.74, 700); eh = ew / 1.74;
+  ecx = W / 2; ecy = H * 0.57;
+
+  generarEscena();
+
+  // fondo: estrellas, 6 y 7 dorados, copos
+  const nEst = Math.max(55, Math.min(170, Math.round(total / 110)));
+  estrellas = [];
+  for (let n = 0; n < nEst; n++) estrellas.push({ i: Math.floor(R() * total), fase: R() * TAU, ch: R() < 0.3 ? "+" : R() < 0.5 ? "*" : "·" });
+  digitos = [];
+  const cuantos = Math.round(Math.min(40, Math.max(16, total / 450)));
+  let intentos = 0;
+  while (digitos.length < cuantos && intentos < 5000) {
+    intentos++;
+    const fila = 1 + Math.floor(R() * (filas - 2)), col = 1 + Math.floor(R() * (columnas - 2));
+    const ex = (xs[col] - cx) / (0.95 * S), ey = (ys[fila] - cy) / (1.2 * S);
+    if (ex * ex + ey * ey < 1) continue;
+    digitos.push({ i: fila * columnas + col, d: R() < 0.5 ? "6" : "7", fase: R() * TAU });
+  }
+  copos = [];
+  for (let n = 0; n < 30; n++) copos.push({ x: R() * W, y: R() * H, v: (16 + R() * 28) * Math.max(0.8, escalaUI), fase: R() * TAU, ch: R() < 0.4 ? "'" : R() < 0.7 ? "·" : "*", co: ["#d9c8a8", "#e6c76b", "#79ae7e", "#f4e4a5"][Math.floor(R() * 4)] });
+}
+
+// ======================= ESCENA 3D DEL ÁRBOL (puntos) =======================
+function generarEscena() {
+  PTS = []; ADORNOS = [];
+  const rng = mulberry32(20261208);
+  const nAnillos = (largo) => Math.max(4, Math.ceil(largo * S / PASO_Y * 2.2));
+  const nCant = (r) => Math.max(10, Math.ceil(r * TAU * S / PASO_X * 2.6));
+  const add = (o) => { o.cx = o.cx === undefined ? 0 : o.cx; o.cy = o.cy === undefined ? o.y : o.cy; o.cz = o.cz === undefined ? 0 : o.cz; PTS.push(o); };
+
+  // 1) tronco
+  { const n = nAnillos(0.36);
+    for (let i = 0; i < n; i++) {
+      const fy = i / (n - 1), y = -0.92 + fy * 0.36, cant = nCant(0.085);
+      for (let j = 0; j < cant; j++) {
+        const phi = TAU * (j + (i % 2) * 0.5) / cant, c = Math.cos(phi), s = Math.sin(phi);
+        add({ x: 0.085 * c, y, z: 0.085 * s, nx: c, ny: -0.05, nz: s, tipo: T_TRONCO, pal: PAL_MADERA, ret: 1.3 + 0.8 * fy, dur: 0.8 });
+      }
+    }
+  }
+  // 2) copa en 5 capas con ramas onduladas
+  CAPAS.forEach(([y0, y1, r0, r1], ci) => {
+    const largo = Math.hypot(y1 - y0, r0 - r1);
+    const n = nAnillos(largo);
+    for (let a = 0; a < n; a++) {
+      const t = a / (n - 1), y = y0 + (y1 - y0) * t, rb = r0 + (r1 - r0) * t, cant = nCant(rb);
+      for (let j = 0; j < cant; j++) {
+        const phi = TAU * (j + (a % 2) * 0.5) / cant;
+        const onda = 0.075 * (1 - t * 0.6) * (Math.sin(7 * phi + ci * 1.1) * 0.65 + Math.cos(13 * phi - ci * 0.7) * 0.35);
+        const r = Math.max(0.01, rb * (1 + onda)), c = Math.cos(phi), s = Math.sin(phi);
+        const nm = Math.hypot(1, 0.42 + 0.15 * onda, 1) ; // (normalizada abajo)
+        let nx = c, ny = 0.42 + 0.15 * onda, nz = s; const m = Math.hypot(nx, ny, nz); nx /= m; ny /= m; nz /= m;
+        add({ x: r * c, y: y - 0.02 * onda, z: r * s, cy: y, nx, ny, nz, tipo: T_COPA, pal: VERDE_COPA, t: t, fase: phi, ret: 2.3 + ci * 0.75 + 0.9 * t, dur: 0.75 });
+      }
+    }
+  });
+  // 3) guirnalda dorada (se enrolla de abajo hacia arriba)
+  { const n = Math.ceil(170 * Math.max(0.8, S / 300));
+    for (let k = 0; k < n; k++) {
+      const t = k / (n - 1), y = -0.55 + t * 1.27, r = radioCopa(y) + 0.02, phi = t * TAU * 4.5;
+      const c = Math.cos(phi), s = Math.sin(phi);
+      add({ x: r * c, y, z: r * s, nx: c, ny: 0.2, nz: s, tipo: T_GUIRNALDA, pal: PAL_DORADO, fase: k * 0.35, ret: 5.4 + t * 2.2, dur: 0.5 });
+    }
+  }
+  // 4) adornos (esferas con 6 y 7)
+  for (let k = 0; k < 26; k++) {
+    const t = (k + 0.5) / 26, y = -0.55 + t * 1.15, phi = k * 2.3999632;
+    const r = radioCopa(y) + 0.012, c = Math.cos(phi), s = Math.sin(phi);
+    ADORNOS.push({ x: r * c, y, z: r * s, rad: 0.078 - 0.030 * t, pal: ADORNO_PALS[k % 4], fase: rng() * TAU, ret: 6.0 + k * 0.13, k });
+  }
+  // 5) regalos
+  const paso = Math.min(PASO_X, PASO_Y) / S / 1.8;
+  function regalo(gx, gz, w, h, d, pal, ret) {
+    const base = -0.92;
+    const caraPt = (x, y, z, nx, ny, nz) => {
+      const fx = (x - gx) / w, fz = (z - gz) / d;
+      const cinta = Math.abs(fx) < 0.14 || Math.abs(fz) < 0.14;
+      add({ x, y, z, cx: gx, cy: base, cz: gz, nx, ny, nz, tipo: cinta ? T_CINTA : T_CAJA, pal: cinta ? PAL_DORADO : pal, ret: ret + (y - base) / h * 0.35, dur: 0.7 });
+    };
+    for (let y = base; y <= base + h + 1e-6; y += paso) {
+      for (let x = -w / 2; x <= w / 2 + 1e-6; x += paso) { caraPt(gx + x, y, gz + d / 2, 0, 0, 1); caraPt(gx + x, y, gz - d / 2, 0, 0, -1); }
+      for (let z = -d / 2; z <= d / 2 + 1e-6; z += paso) { caraPt(gx + w / 2, y, gz + z, 1, 0, 0); caraPt(gx - w / 2, y, gz + z, -1, 0, 0); }
+    }
+    for (let x = -w / 2; x <= w / 2 + 1e-6; x += paso) for (let z = -d / 2; z <= d / 2 + 1e-6; z += paso) caraPt(gx + x, base + h, gz + z, 0, 1, 0);
+    // moño
+    for (const lado of [-1, 1]) for (let q = 0; q < 14; q++) {
+      const a = q / 14 * TAU;
+      add({ x: gx + lado * (0.05 + 0.05 * Math.cos(a)), y: base + h + 0.035 + 0.04 * Math.sin(a), z: gz + 0.01, cx: gx, cy: base, cz: gz, nx: 0, ny: 0.5, nz: 0.85, tipo: T_CINTA, pal: PAL_DORADO, ret: ret + 0.55, dur: 0.5 });
+    }
+  }
+  regalo(-0.42, 0.30, 0.32, 0.27, 0.32, PAL_ROJO, 0.3);
+  regalo(0.44, 0.24, 0.34, 0.31, 0.34, VERDE_COPA, 0.85);
+  // 6) estrella 3D en la punta
+  { const yE = 0.87, Ro = 0.115, Ri = 0.05;
+    const poli = [];
+    for (let k = 0; k < 10; k++) { const a = k * TAU / 10 - Math.PI / 2, rr = k % 2 === 0 ? Ro : Ri; poli.push([Math.cos(a) * rr, -Math.sin(a) * rr * -1]); }
+    const dentro = (px, py) => { let c = false; for (let i = 0, j = poli.length - 1; i < poli.length; j = i++) { const [xi, yi] = poli[i], [xj, yj] = poli[j]; if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) c = !c; } return c; };
+    const pe = paso * 0.9;
+    for (let x = -Ro; x <= Ro; x += pe) for (let y = -Ro; y <= Ro; y += pe) if (dentro(x, y)) for (const z of [-0.018, 0, 0.018]) {
+      add({ x, y: yE + y, z, cx: 0, cy: yE, cz: 0, nx: 0, ny: 0.2, nz: z >= 0 ? 1 : -1, tipo: T_ESTRELLA, pal: PAL_DORADO, fase: x * 9 + y * 7, ret: 8.4, dur: 0.9 });
+    }
+  }
+}
+
+// ======================= RENDER (3D + celdas) =======================
+let RX = 0, RY = 0, RZ = 0;
+function rot(x, y, z) { const x1 = x * cY + z * sY, z1 = -x * sY + z * cY; RX = x1; RY = y * cX - z1 * sX; RZ = y * sX + z1 * cX; }
+function poner(i, z, ch, co) { if (z > zbuf[i]) { zbuf[i] = z; aChar[i] = ch; aColor[i] = co; } }
+
+let CX_ESTRELLA = 0, CY_ESTRELLA = 0, ESTRELLA_ON = 0;
+function dibujarArbol(tA, ahora) {
+  ESTRELLA_ON = 0;
+  for (let q = 0; q < PTS.length; q++) {
+    const p = PTS[q];
+    const sc = salidaRebote((tA - p.ret) / p.dur);
+    if (sc <= 0.03) continue;
+    const px = p.cx + (p.x - p.cx) * sc, py = p.cy + (p.y - p.cy) * sc, pz = p.cz + (p.z - p.cz) * sc;
+    rot(px, py, pz);
+    const x1 = RX, y2 = RY, z2 = RZ;
+    const nx1 = p.nx * cY + p.nz * sY, nz1 = -p.nx * sY + p.nz * cY;
+    const ny2 = p.ny * cX - nz1 * sX, nz2 = p.ny * sX + nz1 * cX;
+    const tipo = p.tipo;
+    if ((tipo === T_COPA || tipo === T_TRONCO) && nz2 < -0.05) continue;     // cara de atrás
+    const k = S * D / (D - z2);
+    const col = Math.round((cx + x1 * k - MARGEN_X) / PASO_X);
+    const row = Math.round((cy - y2 * k - MARGEN_Y) / PASO_Y);
+    if (col < 0 || col >= columnas || row < 0 || row >= filas) continue;
+    const i = row * columnas + col;
+    if (z2 <= zbuf[i]) continue;
+    const luz = limitar01(nx1 * LUZ[0] + ny2 * LUZ[1] + nz2 * LUZ[2]);
+    let ch, co;
+    if (tipo === T_COPA) {
+      const br = limitar01(0.22 + 0.52 * luz + 0.16 * p.t + 0.07 * Math.sin(p.fase * 23 + p.t * 9));
+      ch = caracterPara(br, ruidoA[i]); co = colorPara(p.pal, br, ruidoB[i]);
+    } else if (tipo === T_TRONCO) {
+      const br = limitar01(0.22 + 0.58 * luz);
+      ch = Math.abs(x1) > 0.055 ? "|" : ((row + col) % 2 === 0 ? "6" : "7"); co = colorPara(p.pal, br, ruidoB[i]);
+    } else if (tipo === T_GUIRNALDA) {
+      const pu = 0.5 + 0.5 * Math.sin(ahora * 3 + p.fase), br = limitar01(0.45 + 0.45 * pu + 0.15 * luz);
+      ch = pu > 0.6 ? "*" : pu > 0.3 ? "+" : "·"; co = colorPara(PAL_DORADO, br, ruidoB[i]);
+    } else if (tipo === T_CINTA) {
+      const br = limitar01(0.45 + 0.45 * luz);
+      ch = ruidoA[i] > 0.4 ? "+" : "*"; co = colorPara(PAL_DORADO, br, ruidoB[i]);
+    } else if (tipo === T_ESTRELLA) {
+      const pu = 0.5 + 0.5 * Math.sin(ahora * 3.6 + p.fase);
+      ch = pu > 0.45 ? "*" : "+"; co = colorPara(PAL_DORADO, limitar01(0.6 + 0.4 * pu), ruidoB[i]);
+      if (!ESTRELLA_ON) { rot(0, 0.87, 0); CX_ESTRELLA = cx + RX * (S * D / (D - RZ)); CY_ESTRELLA = cy - RY * (S * D / (D - RZ)); ESTRELLA_ON = sc; }
+    } else {   // caja: hecha de 6 y 7
+      const br = limitar01(0.28 + 0.55 * luz);
+      ch = (row + col) % 2 === 0 ? "6" : "7"; co = colorPara(p.pal, br, ruidoB[i]);
+    }
+    zbuf[i] = z2; aChar[i] = ch; aColor[i] = co;
+  }
+
+  // adornos: esferas con brillo y un 6 o 7 en el centro
+  for (const a of ADORNOS) {
+    const sc = salidaRebote((tA - a.ret) / 0.7);
+    if (sc <= 0.05) continue;
+    rot(a.x, a.y, a.z);
+    const k = S * D / (D - RZ);
+    const rpx = a.rad * k * sc;
+    const fc = (cx + RX * k - MARGEN_X) / PASO_X, fr = (cy - RY * k - MARGEN_Y) / PASO_Y;
+    const rc = rpx / PASO_X, rr = rpx / PASO_Y;
+    const pu = 0.5 + 0.5 * Math.sin(ahora * 2.8 + a.fase);
+    for (let row = Math.max(0, Math.floor(fr - rr - 1)); row <= Math.min(filas - 1, Math.ceil(fr + rr + 1)); row++) {
+      for (let col = Math.max(0, Math.floor(fc - rc - 1)); col <= Math.min(columnas - 1, Math.ceil(fc + rc + 1)); col++) {
+        const dx = (col - fc) * PASO_X / Math.max(rpx, 0.01), dy = -(row - fr) * PASO_Y / Math.max(rpx, 0.01);
+        const d2 = dx * dx + dy * dy;
+        if (d2 > 1.15) continue;
+        const i = row * columnas + col;
+        const nz = Math.sqrt(Math.max(0, 1 - d2));
+        const luz = limitar01(dx * LUZ[0] + dy * LUZ[1] + nz * LUZ[2]);
+        let ch, co;
+        const centro = Math.abs(col - fc) < 0.9 && Math.abs(row - fr) < 0.9;
+        if (centro || rpx < PASO_X * 0.9) {
+          ch = a.k % 2 === 0 ? "6" : "7";
+          co = pu > 0.8 ? "#fff8df" : colorPara(a.pal, limitar01(0.55 + 0.4 * pu), 0.5);
+        } else {
+          const br = limitar01(0.22 + 0.62 * luz + 0.15 * pu * luz + (luz > 0.93 ? 0.2 : 0));
+          ch = caracterPara(br * 0.8, ruidoA[i]); co = colorPara(a.pal, br, ruidoB[i]);
+        }
+        poner(i, RZ + 0.02 + nz * a.rad, ch, co);
+      }
+    }
+  }
+
+  // destellos de la estrella
+  if (ESTRELLA_ON > 0.6) {
+    const pul = 0.5 + 0.5 * Math.sin(ahora * 4);
+    const rays = [[0, -1, "|"], [0, 1, "|"], [-1, 0, "-"], [1, 0, "-"]];
+    for (const [dx, dy, c] of rays) for (let m = 3; m <= 6; m++) {
+      if (m > 3 + pul * 3.2) break;
+      const col = Math.round((CX_ESTRELLA - MARGEN_X) / PASO_X + dx * m * (dx ? 1.3 : 1)), row = Math.round((CY_ESTRELLA - MARGEN_Y) / PASO_Y + dy * m);
+      if (col < 0 || col >= columnas || row < 0 || row >= filas) continue;
+      poner(row * columnas + col, 5, m > 4 ? "·" : c, PAL_DORADO[Math.max(1, 4 - (m - 3))]);
+    }
+  }
+}
+
+// ======================= CARTA (hecha de caracteres) =======================
+function dSeg(px, py, x1, y1, x2, y2) {
+  const vx = x2 - x1, vy = y2 - y1, l2 = vx * vx + vy * vy;
+  let t = l2 ? ((px - x1) * vx + (py - y1) * vy) / l2 : 0; t = limitar01(t);
+  return Math.hypot(px - (x1 + vx * t), py - (y1 + vy * t));
+}
+function pergamino(i, br, base) {
+  return [caracterPara(limitar01(br) * 0.78, ruidoA[i]), colorPara(PAL_PERG, limitar01(br), ruidoB[i])];
+}
+
+function dibujarCarta(c, ahora) {
+  const hw = ew / 2 * c.kc, hh = eh / 2 * c.kc;
+  if (hw < 3) return;
+  const ecyF = c.ecy;
+  const c0 = Math.max(0, Math.floor((ecx - hw * 1.2 - MARGEN_X) / PASO_X)), c1 = Math.min(columnas - 1, Math.ceil((ecx + hw * 1.2 - MARGEN_X) / PASO_X));
+  const r0 = Math.max(0, Math.floor((ecyF - hh * 2.5 - MARGEN_Y) / PASO_Y)), r1 = Math.min(filas - 1, Math.ceil((ecyF + hh * 1.3 - MARGEN_Y) / PASO_Y));
+  const tip = -1 + 1.06 * Math.cos(c.th);
+  const vt = -0.78 - 1.25 * c.L;
+  const rs = ew * 0.07 * c.sel * c.kc * (1 + 0.04 * Math.sin(ahora * 3));
+  const aletaCerrada = c.th < Math.PI / 2;
+  const total2 = 2 * hw + 2 * hh;
+  const frente = c.rev * 1.9;
+  for (let row = r0; row <= r1; row++) {
+    const py = ys[row] - ecyF, v = py / hh;
+    for (let col = c0; col <= c1; col++) {
+      const px = xs[col] - ecx, u = px / hw;
+      const i = row * columnas + col;
+      let ch = null, co = null;
+
+      // --- sello de lacre (pegado a la punta de la solapa)
+      if (rs > 1 && aletaCerrada) {
+        const dd = Math.hypot(px, py - tip * hh) / rs;
+        if (dd < 1) {
+          const nz = Math.sqrt(1 - dd * dd), dx = px / rs, dy = -(py - tip * hh) / rs;
+          const luz = limitar01(dx * LUZ[0] + dy * LUZ[1] + nz * LUZ[2]);
+          if (dd > 0.78) { ch = ruidoA[i] < 0.5 ? "o" : "O"; co = PAL_DORADO[2 + Math.floor(luz * 3)]; }
+          else if (dd < 0.2) { ch = "*"; co = "#fff8df"; }
+          else { const br = 0.35 + 0.5 * luz; ch = caracterPara(br, ruidoA[i]); co = colorPara(PAL_ROJO, br, ruidoB[i]); }
+          poner(i, -1, ch, co); continue;
+        }
+      }
+      const dentro = Math.abs(u) <= 1 && Math.abs(v) <= 1;
+      const mask = Math.hypot(u * 0.55, v * 0.8) < frente + (ruidoB[i] - 0.5) * 0.25;
+      const orilla = Math.abs(Math.hypot(u * 0.55, v * 0.8) - frente) < 0.05 && c.rev < 1.1;
+
+      // --- sombra y borde dorado se dibujan aunque aún no esté el papel
+      let enBorde = false, enBordeIn = false;
+      if (dentro) {
+        const be = Math.min((1 - Math.abs(u)) * hw, (1 - Math.abs(v)) * hh);
+        if (be < PASO_X * 1.1 || be < PASO_Y * 0.9) {
+          let m;
+          if ((1 - Math.abs(v)) * hh < (1 - Math.abs(u)) * hw) m = v < 0 ? Math.abs(u) * hw : hw + 2 * hh + (1 - Math.abs(u)) * hw;
+          else m = hw + (v + 1) * hh;
+          if (m / total2 <= c.borde) enBorde = true;
+        } else if (be < PASO_X * 2.1 && c.rev > 0.5 && mask) enBordeIn = true;
+      }
+
+      // --- solapa de arriba (cerrada: tapa; abierta: queda detrás de la carta)
+      let enAleta = false;
+      if (aletaCerrada) {
+        if (v >= -1 && v <= tip && tip + 1 > 0.01 && Math.abs(u) <= (tip - v) / (tip + 1)) enAleta = 1;
+      } else if (v <= -1 && v >= tip && -1 - tip > 0.01 && Math.abs(u) <= (v - tip) / (-1 - tip)) enAleta = 2;
+      if (enAleta === 1 && mask) {
+        const mg = ((tip - v) / (tip + 1) - Math.abs(u)) * hw;
+        if (mg < PASO_X * 1.7) { ch = u < 0 ? "\\" : "/"; co = PAL_DORADO[3 + (ruidoB[i] < 0.5 ? 1 : 0)]; }
+        else { ch = ruidoA[i] < 0.6 ? "." : "'"; co = PAL_PERG[4 + (ruidoB[i] < 0.5 ? 1 : 0)]; }
+        poner(i, -1, ch, co); continue;
+      }
+
+      if (mask) {
+        // --- carta (hoja) que asoma por el sobre
+        const vV = 0.06 - 1.06 * Math.abs(u);
+        if (c.letra && Math.abs(u) <= 0.8 && v >= vt && v < vV) {
+          const bl = Math.min((0.8 - Math.abs(u)) * hw, (v - vt) * hh);
+          if (bl < PASO_X * 0.9) { ch = "="; co = PAL_DORADO[2 + Math.floor(ruidoB[i] * 2)]; }
+          else if (row % 3 === 0 && Math.abs(u) < 0.58 && v > vt + 0.28) { ch = "-"; co = PAL_PERG[2]; }
+          else { ch = ruidoA[i] < 0.5 ? "." : "'"; co = PAL_PERG[4 + (ruidoB[i] < 0.4 ? 1 : 0)]; }
+          poner(i, -1, ch, co); continue;
+        }
+        if (dentro) {
+          if (enBorde) { const sh = 0.5 + 0.5 * Math.sin(ahora * 3 + (col + row) * 0.35); ch = Math.abs(u) > Math.abs(v) * hh / hw ? "|" : "="; co = PAL_DORADO[2 + Math.floor(sh * 3.4)]; poner(i, -1, ch, co); continue; }
+          if (enBordeIn) { ch = ruidoA[i] < 0.5 ? "-" : "~"; co = PAL_PERG[1]; poner(i, -1, ch, co); continue; }
+          if (v > vV) {
+            // frente del sobre: papel, solapa inferior y dobleces
+            const enBajo = v > 0.06 + 0.94 * Math.abs(u);
+            let br = 0.50 + 0.10 * (1 - v) * 0.5 + 0.1 * (ruidoB[i] - 0.5) - (enBajo ? 0.1 : 0);
+            const dLado = Math.min(dSeg(px, py, -0.95 * hw, 0.9 * hh, -0.43 * hw, 0.29 * hh), dSeg(px, py, 0.95 * hw, 0.9 * hh, 0.43 * hw, 0.29 * hh));
+            const dV = dSeg(px, py, -hw, hh * 0.99, 0, hh * 0.06) < PASO_X * 0.6 || dSeg(px, py, hw, hh * 0.99, 0, hh * 0.06) < PASO_X * 0.6;
+            if (c.dob > ruidoA[i] && (dLado < PASO_X * 0.55 || dV)) {
+              if (dV) ch = u < 0 ? "/" : "\\"; else ch = u < 0 ? "/" : "\\";
+              co = PAL_PERG[1];
+            } else {
+              [ch, co] = pergamino(i, br);
+              if (enBajo && ruidoA[i] < 0.35) ch = ruidoB[i] < 0.5 ? "_" : "-";
+            }
+          } else {
+            // interior del sobre: forro rojo hecho de 6 y 7
+            const br = 0.26 + 0.14 * Math.sin((col + row) * 0.9) + 0.1 * ruidoB[i];
+            ch = (row + col) % 2 === 0 ? "6" : "7"; co = colorPara(PAL_ROJO, br, ruidoB[i]);
+          }
+          if (orilla) { ch = "+"; co = PAL_DORADO[4]; }
+          poner(i, -1, ch, co); continue;
+        }
+        if (enAleta === 2) {
+          const br = 0.34 + 0.2 * Math.sin((col - row) * 0.8) + 0.12 * ruidoB[i];
+          const mg = ((v - tip) / (-1 - tip) - Math.abs(u)) * hw;
+          if (mg < PASO_X) { ch = u < 0 ? "\\" : "/"; co = PAL_PERG[4]; }
+          else { ch = (row + col) % 2 === 0 ? "6" : "7"; co = colorPara(PAL_ROJO, br, ruidoB[i]); }
+          poner(i, -1, ch, co); continue;
+        }
+      } else if (enBorde && dentro) {
+        const sh = 0.5 + 0.5 * Math.sin(ahora * 3 + (col + row) * 0.35);
+        ch = Math.abs(u) > Math.abs(v) * hh / hw ? "|" : "="; co = PAL_DORADO[2 + Math.floor(sh * 3.4)]; poner(i, -1, ch, co); continue;
+      }
+      // sombra bajo el sobre
+      if (!dentro && c.rev > 0.35 && Math.abs(u - 0.03) <= 1 && Math.abs(v - 0.06) <= 1 && v > -0.9) { poner(i, -2, ":", "#0f2a1c"); }
+    }
+  }
+  // ondas de aviso alrededor del sello (invitan a tocar)
+  if (c.listo && rs > 1) {
+    for (let k = 0; k < 2; k++) {
+      const ph = ((ahora * 0.5 + k * 0.5) % 1), rad = rs * (1.5 + ph * 3.6), n = Math.ceil(rad * TAU / PASO_X * 0.85);
+      const co = PAL_DORADO[Math.max(0, 4 - Math.floor(ph * 5))];
+      for (let j = 0; j < n; j++) {
+        const an = j / n * TAU, col = Math.round((ecx + Math.cos(an) * rad - MARGEN_X) / PASO_X), row = Math.round((ecyF + c.tipPx + Math.sin(an) * rad * 0.8 - MARGEN_Y) / PASO_Y);
+        if (col < 0 || col >= columnas || row < 0 || row >= filas) continue;
+        poner(row * columnas + col, -1.5, ph < 0.5 ? "o" : ".", co);
+      }
+    }
+  }
+}
+
+// ======================= ESTADO, ENTRADA Y BUCLE =======================
+let modo = "carta";             // carta -> abriendo -> arbol -> explosion -> carta ...
+let tModo = performance.now();  // inicio del modo actual
+let ang = 0.35, arrastrando = false, ultimoX = 0;
+let particulas = [], chispas = [];
+let ultimoCuadro = performance.now();
+
+function empezarCarta(ahora) { modo = "carta"; tModo = ahora; chispas = []; particulas = []; }
+function abrir(ahora) {
+  modo = "abriendo"; tModo = ahora;
+  const sx = ecx, sy = ecy;
+  for (let n = 0; n < 46; n++) {
+    const a = Math.random() * TAU, v = 60 + Math.random() * 200;
+    chispas.push({ x: sx, y: sy - eh * 0.0, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, t0: ahora, vida: 0.9 + Math.random() * 0.9, ch: Math.random() < 0.5 ? "*" : "+", co: PAL_DORADO[2 + Math.floor(Math.random() * 4)] });
+  }
+}
+lienzo.addEventListener("pointerdown", (e) => {
+  const ahora = performance.now();
+  if (modo === "carta" && (ahora - tModo) / 1000 >= 4.2) { abrir(ahora); return; }
+  if (modo === "arbol") { arrastrando = true; ultimoX = e.clientX; try { lienzo.setPointerCapture(e.pointerId); } catch (_) {} }
+});
+lienzo.addEventListener("pointermove", (e) => { if (arrastrando) { ang += (e.clientX - ultimoX) * 0.012; ultimoX = e.clientX; } });
+const soltar = () => { arrastrando = false; };
+lienzo.addEventListener("pointerup", soltar);
+lienzo.addEventListener("pointercancel", soltar);
+
+let pendiente = false;
+window.addEventListener("resize", () => { if (pendiente) return; pendiente = true; requestAnimationFrame(() => { pendiente = false; configurar(); }); });
+window.addEventListener("orientationchange", () => { if (pendiente) return; pendiente = true; requestAnimationFrame(() => { pendiente = false; configurar(); }); });
+
+configurar();
+
+function textoAnimado(txt, prog, x0, y, fuentePx, color, peso) {
+  if (!txt || prog <= 0) return;
+  ctx.font = (peso || "bold") + " " + fuentePx + "px Consolas, 'Courier New', 'Noto Sans CJK SC', monospace";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  const w = ctx.measureText(txt).width;
+  const n = Math.floor(limitar01(prog) * txt.length);
+  ctx.fillStyle = color;
+  ctx.fillText(txt.slice(0, n), W / 2 - w / 2, y);
+  if (n < txt.length) { ctx.fillStyle = PAL_DORADO[4]; const pre = ctx.measureText(txt.slice(0, n)).width; ctx.fillText("_", W / 2 - w / 2 + pre, y); }
+}
+
+function cuadro(ahoraMs) {
+  const ahora = ahoraMs;
+  const dt = Math.min(0.05, (ahora - ultimoCuadro) / 1000); ultimoCuadro = ahora;
+  const tm = (ahora - tModo) / 1000;
+  const tReloj = ahora / 1000;
+
+  // ---- parámetros según el modo ----
+  let verCarta = false, verArbol = false, tA = 0, mezclaFondo = 0;   // mezclaFondo: 1 = verde carta, 0 = negro
+  let C = null;
+  if (modo === "carta" || modo === "abriendo") {
+    verCarta = true; mezclaFondo = 1;
+    const tb = modo === "carta" ? tm : 99;
+    const to = modo === "abriendo" ? tm : -1;
+    const buildAng = Math.PI * (1 - entraSale((tb - 2.5) / 1.2));
+    const th = modo === "carta" ? buildAng : Math.PI * entraSale((to - 0.2) / 0.85);
+    const L = modo === "carta" ? 0 : salidaCubica((to - 0.85) / 0.7);
+    const sel = modo === "carta" ? salidaRebote((tb - 3.5) / 0.65) : limitar01(1 - to / 0.3);
+    const kc = modo === "abriendo" ? 1 - 0.96 * entraCubica((to - 1.65) / 0.6) : 1;
+    const bob = Math.sin(tReloj * 1.3) * 0.006 * H * (modo === "carta" ? limitar01((tb - 3.6) / 1) : 1);
+    C = {
+      kc, th, L, sel, bob,
+      rev: modo === "carta" ? 1.2 * salidaCubica((tb - 0.9) / 1.9) : 1.2,
+      borde: modo === "carta" ? salidaCubica((tb - 0.15) / 1.5) : 1,
+      dob: modo === "carta" ? limitar01((tb - 1.9) / 0.9) : 1,
+      letra: modo === "carta" ? tb > 1.6 : true,
+      listo: modo === "carta" && tb >= 4.2,
+      ecy: ecy + bob, tipPx: 0,
+    };
+    C.tipPx = (-1 + 1.06 * Math.cos(th)) * (eh / 2 * kc);
+    if (modo === "abriendo") {
+      mezclaFondo = 1 - suave(1.5, 2.3, to);
+      if (to > 1.9) { verArbol = true; tA = to - 1.9; }
+      if (to >= 2.4) { modo = "arbol"; tModo = ahora - (to - 1.9) * 1000; }
+    }
+  }
+  if (modo === "arbol") {
+    verArbol = true; tA = (ahora - tModo) / 1000; mezclaFondo = 0;
+    if (!arrastrando) ang += dt * VEL_GIRO;
+    if (INICIO_EXPLOSION > 0 && tA >= INICIO_EXPLOSION) { /* se dispara abajo, con el último cuadro */ }
+  }
+  if (modo === "explosion") mezclaFondo = 0;
+
+  cY = Math.cos(ang); sY = Math.sin(ang);
+  const aX = 0.15 + 0.025 * Math.sin(tReloj * 0.7); cX = Math.cos(aX); sX = Math.sin(aX);
+
+  zbuf.fill(-1e9); aChar.fill(null); aColor.fill(null);
+  if (verCarta) dibujarCarta(C, tReloj);
+  if (verArbol) dibujarArbol(tA, tReloj);
+
+  // ---- explosión: guardar el último cuadro del árbol ----
+  if (modo === "arbol" && INICIO_EXPLOSION > 0 && tA >= INICIO_EXPLOSION) {
+    particulas = [];
+    for (let i = 0; i < total; i++) {
+      if (aChar[i] === null) continue;
+      const fila = Math.floor(i / columnas), col = i - fila * columnas;
+      particulas.push({ x: xs[col], y: ys[fila], vx: (Math.random() - 0.5) * 220 * escalaUI * 1.2, vy: -(45 + Math.random() * 120) * Math.max(1, escalaUI), lib: Math.random() * 2.4, vida: 3.8 + Math.random() * 2.4, ch: aChar[i], co: aColor[i], edad: -1 });
+    }
+    modo = "explosion"; tModo = ahora;
+  }
+
+  // ---------- dibujo ----------
+  ctx.fillStyle = mezclaFondo >= 1 ? FONDO_CARTA : mezclaFondo <= 0 ? FONDO : mezcla(FONDO, FONDO_CARTA, mezclaFondo);
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = fuente; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+  const fondo = new Map();
+  const enCarta = mezclaFondo > 0.5;
+  const lumen = 1;
+  for (const e of estrellas) {
+    const p = 0.5 + 0.5 * Math.sin(tReloj * 2 + e.fase);
+    if (p > 0.28) fondo.set(e.i, [e.ch, enCarta ? ["#2a5a41", "#347053", "#3f8561", "#5aa57e"][Math.min(3, Math.floor(p * 4))] : ESTRELLAS_COLOR[Math.min(3, Math.floor(p * 4))]]);
+  }
+  const tDig = modo === "carta" ? tm - 3.4 : (verArbol ? tA - 5.2 : (modo === "explosion" ? 9 : (modo === "abriendo" ? 9 : -1)));
+  if (tDig > 0) {
+    const ap = limitar01(tDig / 2.5);
+    for (const g of digitos) {
+      const p = 0.5 + 0.5 * Math.sin(tReloj * 2.5 + g.fase);
+      if (p * ap > 0.16) fondo.set(g.i, [g.d, PAL_DORADO[Math.min(5, 1 + Math.floor(p * 5))]]);
+    }
+  }
+  if (!enCarta && (verArbol || modo === "explosion") && (modo === "explosion" || tA > 1)) {
+    for (const f of copos) {
+      f.y += f.v * dt; if (f.y > H - 8) f.y = 8;
+      const col = Math.round((f.x + Math.sin(tReloj * 1.1 + f.fase) * 14 * escalaUI - MARGEN_X) / PASO_X), row = Math.round((f.y - MARGEN_Y) / PASO_Y);
+      if (col >= 0 && col < columnas && row >= 0 && row < filas) fondo.set(row * columnas + col, [f.ch, f.co]);
+    }
+  }
+
+  const ambiente = enCarta ? AMBIENTE_CARTA : COLOR_AMBIENTE;
+  for (let fila = 0; fila < filas; fila++) {
+    for (let col = 0; col < columnas; col++) {
+      const i = fila * columnas + col;
+      let ch, co;
+      if (modo !== "explosion" && aChar[i] !== null) { ch = aChar[i]; co = aColor[i]; }
+      else if (fondo.has(i)) { [ch, co] = fondo.get(i); }
+      else if ((fila + col) % 6 === 0) { ch = "·"; co = ambiente; }
+      else continue;
+      ctx.fillStyle = co;
+      ctx.fillText(ch, xs[col], ys[fila]);
+    }
+  }
+
+  // chispas doradas (al abrir la carta)
+  if (chispas.length) {
+    chispas = chispas.filter((c) => (ahora - c.t0) / 1000 < c.vida);
+    for (const c of chispas) {
+      const a = (ahora - c.t0) / 1000;
+      c.vy += 140 * dt * 0.4; c.x += c.vx * dt; c.y += c.vy * dt; c.vx *= 0.985;
+      ctx.globalAlpha = limitar01(1 - a / c.vida);
+      ctx.fillStyle = c.co; ctx.fillText(c.ch, c.x, c.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+  // durante la apertura, de la carta suben chispas
+  if (modo === "abriendo" && tm > 0.9 && tm < 1.9 && Math.random() < 0.7) {
+    chispas.push({ x: ecx + (Math.random() - 0.5) * ew * 0.6, y: ecy - eh * 0.7 * (0.5 + Math.random()), vx: (Math.random() - 0.5) * 40, vy: -40 - Math.random() * 60, t0: ahora, vida: 0.8 + Math.random() * 0.6, ch: Math.random() < 0.5 ? "*" : "+", co: PAL_DORADO[3 + Math.floor(Math.random() * 3)] });
+  }
+
+  // ---- textos del árbol (aparecen uno por uno, al final) ----
+  if (verArbol && modo !== "explosion") {
+    const fp = Math.max(11, Math.min(28, W * 0.034, H * 0.036));
+    const yT = Math.max(fp * 1.6, H * 0.065);
+    textoAnimado(TITULO, (tA - 9.0) / 1.6, 0, yT, Math.round(fp), "#f3f1e9", "bold");
+    textoAnimado(SUBTITULO, (tA - 10.6) / 1.4, 0, yT + fp * 1.6, Math.round(fp * 0.85), PAL_DORADO[3], "normal");
+    if (tA > 11.6) {
+      const lw = limitar01((tA - 11.6) / 0.8) * Math.min(W * 0.38, 380);
+      ctx.strokeStyle = "#6b7650"; ctx.lineWidth = 1; ctx.beginPath();
+      ctx.moveTo(W / 2 - lw / 2, yT + fp * 2.7); ctx.lineTo(W / 2 + lw / 2, yT + fp * 2.7); ctx.stroke();
+    }
+    if (TEXTO_ESQUINA && tA > 12.4) {
+      const a = limitar01((tA - 12.4) / 0.8), f2 = Math.max(10, Math.round(fp * 0.8));
+      ctx.font = "normal " + f2 + "px Consolas, 'Courier New', 'Noto Sans CJK SC', monospace";
+      const tw = ctx.measureText(TEXTO_ESQUINA).width, bw = tw + f2 * 1.6, bh = f2 * 2.3, bx = W - bw - Math.max(10, W * 0.02), by = H - bh - Math.max(10, H * 0.02);
+      ctx.globalAlpha = a; ctx.fillStyle = "#7d2931"; ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = "#d2a84b"; ctx.lineWidth = 1; ctx.strokeRect(bx, by, bw, bh);
+      ctx.fillStyle = "#f4e4a5"; ctx.textAlign = "center"; ctx.fillText(TEXTO_ESQUINA, bx + bw / 2, by + bh / 2 + 1);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ---- explosión: partículas con gravedad ----
+  if (modo === "explosion") {
+    const t = (ahora - tModo) / 1000, suelo = H - 18, e = Math.max(1, escalaUI);
+    ctx.font = fuente; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    let vivas = false;
+    for (const p of particulas) {
+      const edad = t - p.lib;
+      if (edad >= p.vida) continue;
+      vivas = true;
+      if (edad < 0) {
+        const tem = Math.max(0, 1 + edad / 0.25);
+        ctx.fillStyle = tem > 0.55 ? "#f4e4a5" : p.co;
+        ctx.fillText(tem > 0.55 ? "*" : p.ch, p.x + Math.sin(tReloj * 48 + p.y) * 2.2 * tem, p.y + Math.cos(tReloj * 54 + p.x) * 1.6 * tem);
+        continue;
+      }
+      p.vy += GRAVEDAD * e * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.x < 10) { p.x = 10; p.vx = Math.abs(p.vx) * 0.48; } else if (p.x > W - 10) { p.x = W - 10; p.vx = -Math.abs(p.vx) * 0.48; }
+      if (p.y > suelo) { p.y = suelo; p.vy = -Math.abs(p.vy) * 0.28; p.vx *= 0.72; }
+      ctx.fillStyle = oscurecer(p.co, edad / p.vida);
+      ctx.fillText(p.ch, p.x, p.y);
+    }
+    if (!vivas) empezarCarta(ahora);        // vuelve la carta: se puede ver otra vez
+  }
+  requestAnimationFrame(cuadro);
+}
+requestAnimationFrame(cuadro);
+</script>
+</body>
+</html>
